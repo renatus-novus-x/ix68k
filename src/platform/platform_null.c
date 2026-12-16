@@ -349,6 +349,10 @@ void pal_key_set_us_layout(int is_us) {
     (void)is_us;
 }
 
+void pal_superimpose_set_config(const pal_superimpose_config_t *config) {
+    (void)config;
+}
+
 int pal_nmi_requested(void) {
     return 0;
 }

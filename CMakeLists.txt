@@ -217,6 +217,33 @@ if(NOT APPLE AND NOT WIN32 AND NOT PLATFORM_NULL)
     list(APPEND PLATFORM_SRC src/platform/platform_linux_aux.c)
 endif()
 
+# スーパーインポーズ背景の他ウィンドウ取り込み（OSごとに実装が分かれる）。
+# Linux は libX11 が見つからない環境でもビルド自体は通し、取り込みだけ
+# 未対応にする（libXcomposite は実行時 dlopen で任意扱い）。
+if(NOT PLATFORM_NULL)
+    if(APPLE)
+        list(APPEND PLATFORM_SRC src/platform/platform_macos_superimpose.m)
+        find_library(SCREENCAPTUREKIT_LIBRARY ScreenCaptureKit REQUIRED)
+        find_library(COREMEDIA_LIBRARY CoreMedia REQUIRED)
+        find_library(COREVIDEO_LIBRARY CoreVideo REQUIRED)
+        list(APPEND PLATFORM_LIBS ${SCREENCAPTUREKIT_LIBRARY} ${COREMEDIA_LIBRARY}
+             ${COREVIDEO_LIBRARY})
+    elseif(WIN32)
+        list(APPEND PLATFORM_SRC src/platform/platform_win_superimpose.c)
+    else()
+        list(APPEND PLATFORM_SRC src/platform/platform_linux_superimpose.c)
+        find_library(X11_LIBRARY X11)
+        find_path(X11_INCLUDE_DIR X11/Xlib.h)
+        if(X11_LIBRARY AND X11_INCLUDE_DIR)
+            add_compile_definitions(PAL_SI_HAVE_X11)
+            include_directories(${X11_INCLUDE_DIR})
+            list(APPEND PLATFORM_LIBS ${X11_LIBRARY} ${CMAKE_DL_LIBS})
+        else()
+            message(STATUS "libX11 not found: superimpose window capture disabled")
+        endif()
+    endif()
+endif()
+
 # src/peripheral/sjis.c（Shift-JIS⇔UTF-8変換）が使う iconv。macOSは別ライブラリ、
 # Linux(glibc)はlibc内蔵のため見つからなくてもよい（tools-host/hu68disk/Makefileと同じ扱い）。
 find_library(ICONV_LIBRARY iconv)

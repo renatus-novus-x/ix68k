@@ -486,6 +486,17 @@ int main(int argc, char *argv[]) {
         .break_key = keyboard_cfg.break_hotkey,
     };
     pal_key_set_hotkey_config(&hotkey_config);
+    pal_superimpose_set_config(&(pal_superimpose_config_t){
+        .enabled = cfg.superimpose,
+        .bg_window = cfg.superimpose_bg_window,
+        .bg_crop_x = cfg.superimpose_bg_crop[0],
+        .bg_crop_y = cfg.superimpose_bg_crop[1],
+        .bg_crop_w = cfg.superimpose_bg_crop[2],
+        .bg_crop_h = cfg.superimpose_bg_crop[3],
+        .key_rgb = cfg.superimpose_key_rgb,
+        .bg_brightness_x100 = cfg.superimpose_bg_brightness_x100,
+        .bg_fit = (pal_superimpose_bg_fit_t)cfg.superimpose_bg_fit,
+    });
     /* メニュー「View」チェックマーク初期値 */
     pal_aux_set_current_window_zoom_x10(cfg.window_zoom_x10);
     if (cfg.window_fullscreen && !pal_is_fullscreen())

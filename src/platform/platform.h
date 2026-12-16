@@ -107,6 +107,29 @@ void pal_key_clear_queue(void);
  * デフォルトは JIS（従来動作を変えない）。 */
 void pal_key_set_us_layout(int is_us);
 
+/* スーパーインポーズ合成（表示段の合成）。有効時は、背景の上に
+ * キー色と完全一致する画素を透明化したゲスト画面を重ねて表示する。
+ * 背景が取得できない場合は通常表示に落ちる。pal_init() 後に呼ぶこと。
+ * platform_null: 何もしない。 */
+typedef enum {
+    PAL_SUPERIMPOSE_BG_FILL = 0, /* 中央切り取りで描画先を埋める（既定） */
+    PAL_SUPERIMPOSE_BG_FIT,      /* 全体が収まるよう縮小し余白は黒 */
+    PAL_SUPERIMPOSE_BG_STRETCH,  /* 描画先いっぱいに引き伸ばす */
+} pal_superimpose_bg_fit_t;
+
+typedef struct {
+    int enabled;
+    const char *bg_window; /* 背景にする他ウィンドウのタイトル（部分一致、UTF-8）。
+                            * NULL・空なら背景なし。毎フレーム取り込む */
+    int bg_crop_x, bg_crop_y, bg_crop_w, bg_crop_h; /* 背景の切り取り矩形。
+                                                     * w/h が0なら端まで */
+    unsigned key_rgb;                               /* キー色 0xRRGGBB */
+    int bg_brightness_x100;                         /* 背景の明るさ 0..100 */
+    pal_superimpose_bg_fit_t bg_fit;
+} pal_superimpose_config_t;
+
+void pal_superimpose_set_config(const pal_superimpose_config_t *config);
+
 /* ホスト側予約キーの設定。キー名は f1〜f24、修飾子は shift/ctrl/alt/gui、
  * "none" は無効。F13〜F17によるXF1〜XF5の直接入力はこの設定に関係なく有効。 */
 typedef struct {

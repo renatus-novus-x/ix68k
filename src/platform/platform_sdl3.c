@@ -1,6 +1,7 @@
 #include "platform/platform_sdl3_internal.h"
 #include "platform/aux_font.h"
 #include "platform/platform_aux_menu.h"
+#include "platform/platform_superimpose.h"
 #ifdef __APPLE__
 #include "platform/platform_macos_aux.h"
 #elif defined(_WIN32)
@@ -11,6 +12,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -62,6 +64,175 @@ int pal_menu_bar_height(void) {
 #endif
 }
 
+/* ---- スーパーインポーズ合成（表示段） ----
+ * 有効時は、背景テクスチャ（他ウィンドウの取り込み）の上に、
+ * キー色と完全一致する画素のアルファを0にしたゲスト画面を重ねる。
+ * ゲストのフレームバッファ自体は書き換えず、提示時に作業バッファへ
+ * 変換して転送する（MCPスクリーンショット等はゲスト画面のみのまま）。
+ * 背景の取得に失敗した場合は通常表示に落ちる。 */
+static struct {
+    int enabled;
+    unsigned key_rgb; /* 0xRRGGBB */
+    int bg_brightness_x100;
+    pal_superimpose_bg_fit_t bg_fit;
+    SDL_Texture *bg_texture;
+    int bg_w, bg_h;
+    SDL_PixelFormat bg_format; /* bg_texture の形式（再生成判定用） */
+    pal_si_capture_t *capture; /* 他ウィンドウ取り込み（bg_window 指定時） */
+    char bg_window[256];       /* 取り込み対象タイトル（再オープン判定用） */
+    int bg_crop[4];            /* 背景の切り取り矩形 x,y,w,h。w/h が0なら端まで */
+    int capture_fail_frames;   /* 取り込み失敗の連続回数（再オープン間隔用） */
+    uint32_t *work;            /* キー変換用作業バッファ（w*h 画素） */
+    size_t work_cap;
+} g_si = {.bg_brightness_x100 = 100, .bg_fit = PAL_SUPERIMPOSE_BG_FILL};
+
+/* ゲストテクスチャのブレンドモードを現在の設定に合わせる。
+ * テクスチャ再生成（pal_init / pal_resize）のたびに呼ぶこと。 */
+static void si_apply_blend_mode(void) {
+    if (!g_texture)
+        return;
+    SDL_SetTextureBlendMode(g_texture, (g_si.enabled && g_si.bg_texture) ? SDL_BLENDMODE_BLEND
+                                                                         : SDL_BLENDMODE_NONE);
+}
+
+static void si_clear_bg_texture(void) {
+    if (g_si.bg_texture) {
+        SDL_DestroyTexture(g_si.bg_texture);
+        g_si.bg_texture = NULL;
+    }
+    g_si.bg_w = g_si.bg_h = 0;
+    g_si.bg_format = SDL_PIXELFORMAT_UNKNOWN;
+}
+
+/* 背景テクスチャへ明るさ（色変調）と不透明描画を設定する。
+ * 取り込み画素のアルファバイトは不定なことがあるため、背景は
+ * ブレンドなしで描き、アルファを無視する。 */
+static void si_apply_bg_texture_state(void) {
+    if (!g_si.bg_texture)
+        return;
+    int b = g_si.bg_brightness_x100 * 255 / 100;
+    SDL_SetTextureColorMod(g_si.bg_texture, (Uint8)b, (Uint8)b, (Uint8)b);
+    SDL_SetTextureBlendMode(g_si.bg_texture, SDL_BLENDMODE_NONE);
+}
+
+void pal_superimpose_set_config(const pal_superimpose_config_t *config) {
+    g_si.enabled = config->enabled;
+    g_si.key_rgb = config->key_rgb & 0xFFFFFFu;
+    g_si.bg_brightness_x100 = config->bg_brightness_x100;
+    g_si.bg_fit = config->bg_fit;
+    g_si.bg_crop[0] = config->bg_crop_x;
+    g_si.bg_crop[1] = config->bg_crop_y;
+    g_si.bg_crop[2] = config->bg_crop_w;
+    g_si.bg_crop[3] = config->bg_crop_h;
+    const char *window = config->bg_window ? config->bg_window : "";
+    if (window[0] != '\0') {
+        if (strcmp(window, g_si.bg_window) != 0) {
+            if (g_si.capture) {
+                pal_si_capture_close(g_si.capture);
+                g_si.capture = NULL;
+            }
+            si_clear_bg_texture();
+            strncpy(g_si.bg_window, window, sizeof(g_si.bg_window) - 1);
+            g_si.bg_window[sizeof(g_si.bg_window) - 1] = '\0';
+            g_si.capture_fail_frames = 0;
+            g_si.capture = pal_si_capture_open(window, 1);
+        }
+    } else {
+        if (g_si.capture) {
+            pal_si_capture_close(g_si.capture);
+            g_si.capture = NULL;
+            si_clear_bg_texture();
+        }
+        g_si.bg_window[0] = '\0';
+    }
+    si_apply_bg_texture_state();
+    si_apply_blend_mode();
+}
+
+/* 他ウィンドウ取り込みの最新フレームを背景テクスチャへ反映する。
+ * 取得できない間は前フレームを保持し、一定間隔で対象を探し直す
+ * （対象ウィンドウが閉じて開き直された場合への追従）。 */
+static void si_update_window_background(void) {
+    if (!g_si.capture) {
+        if (g_si.bg_window[0] != '\0' && ++g_si.capture_fail_frames >= 600) {
+            g_si.capture_fail_frames = 0;
+            g_si.capture = pal_si_capture_open(g_si.bg_window, 0);
+        }
+        return;
+    }
+    const uint8_t *pixels = NULL;
+    int w = 0, h = 0, pitch = 0;
+    pal_si_pixfmt_t fmt = PAL_SI_PIXFMT_ARGB8888;
+    if (!pal_si_capture_frame(g_si.capture, &pixels, &w, &h, &pitch, &fmt)) {
+        if (++g_si.capture_fail_frames >= 600) {
+            g_si.capture_fail_frames = 0;
+            pal_si_capture_close(g_si.capture);
+            g_si.capture = pal_si_capture_open(g_si.bg_window, 0);
+        }
+        return;
+    }
+    g_si.capture_fail_frames = 0;
+    /* 切り取り矩形をフレーム内に収める。 */
+    int cx = g_si.bg_crop[0] < 0 ? 0 : g_si.bg_crop[0];
+    int cy = g_si.bg_crop[1] < 0 ? 0 : g_si.bg_crop[1];
+    int cw = g_si.bg_crop[2] <= 0 ? w - cx : g_si.bg_crop[2];
+    int ch = g_si.bg_crop[3] <= 0 ? h - cy : g_si.bg_crop[3];
+    if (cx + cw > w)
+        cw = w - cx;
+    if (cy + ch > h)
+        ch = h - cy;
+    if (cw <= 0 || ch <= 0)
+        return;
+    SDL_PixelFormat sdl_fmt =
+        (fmt == PAL_SI_PIXFMT_BGRA8888) ? SDL_PIXELFORMAT_BGRA8888 : SDL_PIXELFORMAT_ARGB8888;
+    if (!g_si.bg_texture || g_si.bg_w != cw || g_si.bg_h != ch || g_si.bg_format != sdl_fmt) {
+        si_clear_bg_texture();
+        g_si.bg_texture =
+            SDL_CreateTexture(g_renderer, sdl_fmt, SDL_TEXTUREACCESS_STREAMING, cw, ch);
+        if (!g_si.bg_texture)
+            return;
+        g_si.bg_w = cw;
+        g_si.bg_h = ch;
+        g_si.bg_format = sdl_fmt;
+        si_apply_bg_texture_state();
+        si_apply_blend_mode();
+    }
+    SDL_UpdateTexture(g_si.bg_texture, NULL,
+                      pixels + (size_t)cy * (size_t)pitch + (size_t)cx * 4, pitch);
+}
+
+/* 背景テクスチャを dst 矩形へ、合わせ方（fill/fit/stretch）に従って描く。 */
+static void si_draw_background(const SDL_FRect *dst) {
+    if (g_si.bg_fit == PAL_SUPERIMPOSE_BG_STRETCH) {
+        SDL_RenderTexture(g_renderer, g_si.bg_texture, NULL, dst);
+        return;
+    }
+    float bg_aspect = (float)g_si.bg_w / (float)g_si.bg_h;
+    float dst_aspect = dst->w / dst->h;
+    if (g_si.bg_fit == PAL_SUPERIMPOSE_BG_FIT) {
+        SDL_FRect fitted = *dst;
+        if (bg_aspect > dst_aspect) {
+            fitted.h = dst->w / bg_aspect;
+            fitted.y += (dst->h - fitted.h) * 0.5f;
+        } else {
+            fitted.w = dst->h * bg_aspect;
+            fitted.x += (dst->w - fitted.w) * 0.5f;
+        }
+        SDL_RenderTexture(g_renderer, g_si.bg_texture, NULL, &fitted);
+        return;
+    }
+    /* fill: 中央切り取りで dst を埋める（super-imposer の背景と同じ既定）。 */
+    SDL_FRect src = {0.0f, 0.0f, (float)g_si.bg_w, (float)g_si.bg_h};
+    if (bg_aspect > dst_aspect) {
+        src.w = (float)g_si.bg_h * dst_aspect;
+        src.x = ((float)g_si.bg_w - src.w) * 0.5f;
+    } else {
+        src.h = (float)g_si.bg_w / dst_aspect;
+        src.y = ((float)g_si.bg_h - src.h) * 0.5f;
+    }
+    SDL_RenderTexture(g_renderer, g_si.bg_texture, &src, dst);
+}
+
 int pal_init(const char *title, int w, int h) {
     /* macOSのGameController.framework(GCController、SDL_HINT_JOYSTICK_MFI)が
      * HID記述子非標準の安物パッドを「非対応」として無視しつつもデバイス自体は
@@ -110,6 +281,7 @@ int pal_init(const char *title, int w, int h) {
                                   SDL_TEXTUREACCESS_STREAMING, w, h);
     if (!g_texture)
         return -1;
+    si_apply_blend_mode();
     sdl_input_init_gamepads();
     return 0;
 }
@@ -121,6 +293,17 @@ void pal_quit(void) {
     pal_serial_quit();
     if (g_texture)
         SDL_DestroyTexture(g_texture);
+    if (g_si.bg_texture) {
+        SDL_DestroyTexture(g_si.bg_texture);
+        g_si.bg_texture = NULL;
+    }
+    if (g_si.capture) {
+        pal_si_capture_close(g_si.capture);
+        g_si.capture = NULL;
+    }
+    free(g_si.work);
+    g_si.work = NULL;
+    g_si.work_cap = 0;
     if (g_renderer)
         SDL_DestroyRenderer(g_renderer);
     if (g_window)
@@ -129,18 +312,45 @@ void pal_quit(void) {
 }
 
 void pal_present_frame(const uint32_t *argb, int w, int h) {
-    SDL_UpdateTexture(g_texture, NULL, argb, w * (int)sizeof(uint32_t));
+    if (g_si.enabled && g_si.bg_window[0] != '\0')
+        si_update_window_background();
+    int si_active = g_si.enabled && g_si.bg_texture != NULL;
+    if (si_active) {
+        /* キー色と完全一致する画素のアルファを0にした作業バッファ経由で
+         * 転送する。argb（ゲストのフレームバッファ）自体は書き換えない。 */
+        size_t n = (size_t)w * (size_t)h;
+        if (n > g_si.work_cap) {
+            uint32_t *work = (uint32_t *)realloc(g_si.work, n * sizeof(uint32_t));
+            if (work) {
+                g_si.work = work;
+                g_si.work_cap = n;
+            } else {
+                si_active = 0; /* 確保失敗時は通常表示に落ちる */
+            }
+        }
+        if (si_active) {
+            uint32_t key = g_si.key_rgb;
+            for (size_t i = 0; i < n; i++) {
+                uint32_t px = argb[i] & 0xFFFFFFu;
+                g_si.work[i] = (px == key) ? 0x00000000u : (0xFF000000u | px);
+            }
+            SDL_UpdateTexture(g_texture, NULL, g_si.work, w * (int)sizeof(uint32_t));
+        }
+    }
+    if (!si_active)
+        SDL_UpdateTexture(g_texture, NULL, argb, w * (int)sizeof(uint32_t));
     int inset = pal_corner_inset();
     int bar = pal_menu_bar_height();
     SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);
     SDL_RenderClear(g_renderer);
-    if (inset > 0 || bar > 0) {
+    if (inset > 0 || bar > 0 || si_active) {
         /* コンテンツ矩形を角丸の内側(上端は0、左右下はinset)・Linux版メニュー
          * バーの下(上端をbarぶん下げる)に収める。ウィンドウ実サイズ(手動
          * リサイズ・DPI追従後)を毎フレーム問い合わせ、pal_resizeで加算した
          * 分を差し引いてストレッチ先とする。SDL_GetRenderOutputSizeは
          * ピクセル単位で返るため、ポイント単位のinset/barをSDL_GetWindow
-         * PixelDensity()の比率でピクセル単位へ換算してから使う。 */
+         * PixelDensity()の比率でピクセル単位へ換算してから使う。
+         * スーパーインポーズ時は背景とゲストで同じ矩形を使う。 */
         int out_w, out_h;
         SDL_GetRenderOutputSize(g_renderer, &out_w, &out_h);
         float density = SDL_GetWindowPixelDensity(g_window);
@@ -148,6 +358,8 @@ void pal_present_frame(const uint32_t *argb, int w, int h) {
         int bar_px = (int)(bar * density + 0.5f);
         SDL_FRect dst = {(float)inset_px, (float)bar_px, (float)(out_w - inset_px * 2),
                          (float)(out_h - inset_px - bar_px)};
+        if (si_active)
+            si_draw_background(&dst);
         SDL_RenderTexture(g_renderer, g_texture, NULL, &dst);
     } else {
         SDL_RenderTexture(g_renderer, g_texture, NULL, NULL);
@@ -381,6 +593,7 @@ void pal_resize(int native_w, int native_h, int display_w, int display_h) {
      */
     g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888,
                                   SDL_TEXTUREACCESS_STREAMING, native_w, native_h);
+    si_apply_blend_mode();
 }
 
 void pal_toggle_fullscreen(void) {
