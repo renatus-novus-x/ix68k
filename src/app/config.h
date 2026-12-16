@@ -38,8 +38,16 @@ typedef struct {
                                 */
     int joystick_pad[2];       /* #1/#2 に使うゲームパッドの列挙番号（1始まり）。0=自動 */
     int cpu_clock_mhz;
-    int window_fullscreen;                /* 1=フルスクリーンで起動 */
-    int window_zoom_x10;                  /* 画面の表示倍率を10倍した整数（10/15/20）。既定10 */
+    int window_fullscreen; /* 1=フルスクリーンで起動 */
+    int window_zoom_x10;   /* 画面の表示倍率を10倍した整数（10/15/20）。既定10 */
+    /* スーパーインポーズ合成（表示段で背景の上にキー色を抜いたゲスト画面を重ねる）。
+     * 背景ウィンドウが見つからない場合は通常表示に落ちる。 */
+    int superimpose;                      /* 1=有効 */
+    char superimpose_bg_window[256];      /* 背景にする他ウィンドウのタイトル（部分一致） */
+    int superimpose_bg_crop[4];           /* 背景の切り取り矩形 x,y,w,h。w/h が0なら端まで */
+    unsigned superimpose_key_rgb;         /* キー色 0xRRGGBB。既定 0x000000（黒） */
+    int superimpose_bg_brightness_x100;   /* 背景の明るさ 0..100。既定100 */
+    int superimpose_bg_fit;               /* 背景の合わせ方: 0=fill 1=fit 2=stretch。既定0 */
     unsigned local_memory_mb;             /* 060turbo ローカルメモリ。0=off、16/32/64/128 */
     x68k_ram_init_t ram_init;             /* リセット・起動時のメインRAMの初期化（既定 off） */
     x68k_timing_profile_t timing_profile; /* series。accelerator 指定時は解決後に置換される */
@@ -85,6 +93,7 @@ typedef enum {
     X68K_CONFIG_ERROR_RAM_INIT,
     X68K_CONFIG_ERROR_RAM_SEED,
     X68K_CONFIG_ERROR_RAM_SEED_MODE, /* random 以外でシードを指定した */
+    X68K_CONFIG_ERROR_SUPERIMPOSE,   /* superimpose 系の指定値が不正 */
 } x68k_config_error_code_t;
 
 typedef struct {

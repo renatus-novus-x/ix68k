@@ -234,6 +234,49 @@ int main(void) {
     assert(cfg.window_fullscreen == 1 && cfg.window_zoom_x10 == 10);
     assert(remove("window_scale_config_test.cfg") == 0);
 
+    /* superimpose 系: 既定は無効・キー色は黒・明るさ100・fill。.cfg と CLI で
+     * 指定でき、CLI が優先。不正なキー色・明るさ・合わせ方は設定エラー。 */
+    char *si_default_argv[] = {"x68000", "-no-config"};
+    assert(load_config(2, si_default_argv, &cfg, &opt) == 0);
+    assert(cfg.superimpose == 0 && cfg.superimpose_bg_window[0] == '\0');
+    assert(cfg.superimpose_key_rgb == 0x000000u);
+    assert(cfg.superimpose_bg_brightness_x100 == 100 && cfg.superimpose_bg_fit == 0);
+    FILE *si_file = fopen("superimpose_config_test.cfg", "w");
+    assert(si_file);
+    fputs("superimpose = true\n"
+          "superimpose_bg_window = EARTH\n"
+          "superimpose_key = FF00FF\n"
+          "superimpose_bg_brightness = 0.85\n"
+          "superimpose_bg_fit = fit\n",
+          si_file);
+    fclose(si_file);
+    char *si_cfg_argv[] = {"x68000", "-config", "superimpose_config_test.cfg"};
+    assert(load_config(3, si_cfg_argv, &cfg, &opt) == 0);
+    assert(cfg.superimpose == 1 && strcmp(cfg.superimpose_bg_window, "EARTH") == 0);
+    assert(cfg.superimpose_key_rgb == 0xFF00FFu);
+    assert(cfg.superimpose_bg_brightness_x100 == 85 && cfg.superimpose_bg_fit == 1);
+    char *si_cli_argv[] = {"x68000", "-config", "superimpose_config_test.cfg", "-superimpose",
+                           "false", "-superimpose-key", "00ff00", "-superimpose-bg-fit",
+                           "stretch"};
+    assert(load_config(9, si_cli_argv, &cfg, &opt) == 0);
+    assert(cfg.superimpose == 0 && cfg.superimpose_key_rgb == 0x00FF00u);
+    assert(cfg.superimpose_bg_fit == 2);
+    char *si_bad_key_argv[] = {"x68000", "-no-config", "-superimpose-key", "GGGGGG"};
+    assert(load_config(4, si_bad_key_argv, &cfg, &opt) != 0);
+    char *si_bad_bright_argv[] = {"x68000", "-no-config", "-superimpose-bg-brightness", "1.5"};
+    assert(load_config(4, si_bad_bright_argv, &cfg, &opt) != 0);
+    char *si_bad_fit_argv[] = {"x68000", "-no-config", "-superimpose-bg-fit", "crop"};
+    assert(load_config(4, si_bad_fit_argv, &cfg, &opt) != 0);
+    assert(remove("superimpose_config_test.cfg") == 0);
+    char *si_win_argv[] = {"x68000", "-no-config", "-superimpose-bg-window", "YouTube",
+                           "-superimpose-bg-crop", "10,20,640,360"};
+    assert(load_config(6, si_win_argv, &cfg, &opt) == 0);
+    assert(strcmp(cfg.superimpose_bg_window, "YouTube") == 0);
+    assert(cfg.superimpose_bg_crop[0] == 10 && cfg.superimpose_bg_crop[1] == 20);
+    assert(cfg.superimpose_bg_crop[2] == 640 && cfg.superimpose_bg_crop[3] == 360);
+    char *si_bad_crop_argv[] = {"x68000", "-no-config", "-superimpose-bg-crop", "1,2,3"};
+    assert(load_config(4, si_bad_crop_argv, &cfg, &opt) != 0);
+
     /* joy1/joy2: 既定は0（自動）。.cfg で列挙番号を指定でき、範囲外・非数は設定エラー。 */
     assert(cfg.joystick_pad[0] == 0 && cfg.joystick_pad[1] == 0);
     FILE *joy_pad_file = fopen("joystick_pad_config_test.cfg", "w");

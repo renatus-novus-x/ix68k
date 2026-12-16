@@ -44,6 +44,13 @@ external_fdd = false
 # ---- 表示 ----
 # 画面の大きさ: 1 | 1.5 | 2 | fullscreen（既定 1）。起動オプション -window-scale でも指定できる。
 # window_scale = 1
+# スーパーインポーズ合成: 背景の上に、キー色を透明化したゲスト画面を重ねる
+# superimpose = true
+# superimpose_bg_window = YouTube（背景にする他ウィンドウのタイトル部分一致）
+# superimpose_bg_crop = 0,0,0,0（背景の切り取り矩形 x,y,w,h。w/h が0なら端まで）
+# superimpose_key = 000000（キー色 RRGGBB。既定は黒）
+# superimpose_bg_brightness = 1.0（背景の明るさ 0.0〜1.0）
+# superimpose_bg_fit = fill（背景の合わせ方: fill | fit | stretch）
 
 # ---- ホスト連携 ----
 # ホストのフォルダをゲストのドライブとして共有する（HOSTDRV）

@@ -128,6 +128,75 @@ static int parse_window_scale(const char *v, x68k_config_t *cfg) {
     return 0;
 }
 
+/* superimpose_key / -superimpose-key: RRGGBB 形式の16進6桁。
+ * cfg では # が行末コメントになるため、先頭の # は受け付けない。 */
+static int parse_superimpose_key(const char *v, unsigned *out) {
+    if (strlen(v) != 6)
+        return 0;
+    unsigned rgb = 0;
+    for (int i = 0; i < 6; i++) {
+        char c = v[i];
+        unsigned d;
+        if (c >= '0' && c <= '9')
+            d = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            d = (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            d = (unsigned)(c - 'A' + 10);
+        else
+            return 0;
+        rgb = (rgb << 4) | d;
+    }
+    *out = rgb;
+    return 1;
+}
+
+/* superimpose_bg_brightness / -superimpose-bg-brightness: 0.0..1.0。
+ * 内部では100倍した整数（0..100）で持つ。 */
+static int parse_superimpose_brightness(const char *v, int *out_x100) {
+    char *end;
+    double n = strtod(v, &end);
+    if (*v == '\0' || *end != '\0' || n < 0.0 || n > 1.0)
+        return 0;
+    *out_x100 = (int)(n * 100.0 + 0.5);
+    return 1;
+}
+
+/* superimpose_bg_fit / -superimpose-bg-fit: fill | fit | stretch。 */
+static int parse_superimpose_fit(const char *v, int *out) {
+    if (strcmp(v, "fill") == 0)
+        *out = 0;
+    else if (strcmp(v, "fit") == 0)
+        *out = 1;
+    else if (strcmp(v, "stretch") == 0)
+        *out = 2;
+    else
+        return 0;
+    return 1;
+}
+
+/* superimpose_bg_crop / -superimpose-bg-crop: "x,y,w,h"（0以上の整数。
+ * w/h が0なら背景の端まで）。 */
+static int parse_superimpose_crop(const char *v, int crop[4]) {
+    const char *p = v;
+    for (int i = 0; i < 4; i++) {
+        char *end;
+        long n = strtol(p, &end, 10);
+        if (end == p || n < 0 || n > 65535)
+            return 0;
+        crop[i] = (int)n;
+        p = end;
+        if (i < 3) {
+            if (*p != ',')
+                return 0;
+            p++;
+        } else if (*p != '\0') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* joy1/joy2: 0（自動）または 1..JOYSTICK_PAD_MAX。 */
 static int parse_joystick_pad(const char *v, int *out) {
     char *end;
@@ -245,6 +314,22 @@ static int config_load_file(const char *path, x68k_config_t *cfg, x68k_config_er
             cfg->text_auto_probe = parse_bool(val);
         else if (strcmp(key, "window_scale") == 0 && !parse_window_scale(val, cfg))
             set_error(error, X68K_CONFIG_ERROR_WINDOW_SCALE, key, val);
+        else if (strcmp(key, "superimpose") == 0)
+            cfg->superimpose = parse_bool(val);
+        else if (strcmp(key, "superimpose_bg_window") == 0)
+            strncpy(cfg->superimpose_bg_window, val, sizeof(cfg->superimpose_bg_window) - 1);
+        else if (strcmp(key, "superimpose_bg_crop") == 0 &&
+                 !parse_superimpose_crop(val, cfg->superimpose_bg_crop))
+            set_error(error, X68K_CONFIG_ERROR_SUPERIMPOSE, key, val);
+        else if (strcmp(key, "superimpose_key") == 0 &&
+                 !parse_superimpose_key(val, &cfg->superimpose_key_rgb))
+            set_error(error, X68K_CONFIG_ERROR_SUPERIMPOSE, key, val);
+        else if (strcmp(key, "superimpose_bg_brightness") == 0 &&
+                 !parse_superimpose_brightness(val, &cfg->superimpose_bg_brightness_x100))
+            set_error(error, X68K_CONFIG_ERROR_SUPERIMPOSE, key, val);
+        else if (strcmp(key, "superimpose_bg_fit") == 0 &&
+                 !parse_superimpose_fit(val, &cfg->superimpose_bg_fit))
+            set_error(error, X68K_CONFIG_ERROR_SUPERIMPOSE, key, val);
         else if (strcmp(key, "cpu_clock") == 0) {
             if (!parse_cpu_clock(val, &cfg->cpu_clock_mhz))
                 set_error(error, X68K_CONFIG_ERROR_CPU_CLOCK, key, val);
@@ -341,6 +426,13 @@ static const char s_default_config[] =
     "# 画面の大きさ: 1 | 1.5 | 2 | fullscreen（既定 1）。起動オプション -window-scale "
     "でも指定できる。\n"
     "# window_scale = 1\n"
+    "# スーパーインポーズ合成: 背景の上に、キー色を透明化したゲスト画面を重ねる\n"
+    "# superimpose = true\n"
+    "# superimpose_bg_window = YouTube（背景にする他ウィンドウのタイトル部分一致）\n"
+    "# superimpose_bg_crop = 0,0,0,0（背景の切り取り矩形 x,y,w,h。w/h が0なら端まで）\n"
+    "# superimpose_key = 000000（キー色 RRGGBB。既定は黒）\n"
+    "# superimpose_bg_brightness = 1.0（背景の明るさ 0.0〜1.0）\n"
+    "# superimpose_bg_fit = fill（背景の合わせ方: fill | fit | stretch）\n"
     "\n"
     "# ---- ホスト連携 ----\n"
     "# ホストのフォルダをゲストのドライブとして共有する（HOSTDRV）\n"
@@ -549,6 +641,7 @@ static int config_load_defaults_and_file(int argc, char *argv[], x68k_config_t *
     strncpy(cfg->keyboard_layout, "jis", sizeof(cfg->keyboard_layout) - 1);
     strncpy(cfg->resample_mode, "linear", sizeof(cfg->resample_mode) - 1);
     cfg->window_zoom_x10 = X68K_WINDOW_ZOOM_X10_1;
+    cfg->superimpose_bg_brightness_x100 = 100;
     cfg->text_auto_probe = 1;
     cfg->joystick_select_start = 1;
     int no_config = 0;
@@ -619,6 +712,30 @@ static int parse_cli(int argc, char *argv[], x68k_config_t *cfg, x68k_cli_option
         else if (strcmp(argv[i], "-window-scale") == 0) {
             if (++i >= argc || !parse_window_scale(argv[i], cfg))
                 set_error(error, X68K_CONFIG_ERROR_WINDOW_SCALE, "-window-scale",
+                          i < argc ? argv[i] : "");
+        }
+        else if (strcmp(argv[i], "-superimpose") == 0 && i + 1 < argc) cfg->superimpose =
+            parse_bool(argv[++i]);
+        else STRING_OPTION("-superimpose-bg-window", cfg->superimpose_bg_window);
+        else if (strcmp(argv[i], "-superimpose-bg-crop") == 0) {
+            if (++i >= argc || !parse_superimpose_crop(argv[i], cfg->superimpose_bg_crop))
+                set_error(error, X68K_CONFIG_ERROR_SUPERIMPOSE, "-superimpose-bg-crop",
+                          i < argc ? argv[i] : "");
+        }
+        else if (strcmp(argv[i], "-superimpose-key") == 0) {
+            if (++i >= argc || !parse_superimpose_key(argv[i], &cfg->superimpose_key_rgb))
+                set_error(error, X68K_CONFIG_ERROR_SUPERIMPOSE, "-superimpose-key",
+                          i < argc ? argv[i] : "");
+        }
+        else if (strcmp(argv[i], "-superimpose-bg-brightness") == 0) {
+            if (++i >= argc ||
+                !parse_superimpose_brightness(argv[i], &cfg->superimpose_bg_brightness_x100))
+                set_error(error, X68K_CONFIG_ERROR_SUPERIMPOSE, "-superimpose-bg-brightness",
+                          i < argc ? argv[i] : "");
+        }
+        else if (strcmp(argv[i], "-superimpose-bg-fit") == 0) {
+            if (++i >= argc || !parse_superimpose_fit(argv[i], &cfg->superimpose_bg_fit))
+                set_error(error, X68K_CONFIG_ERROR_SUPERIMPOSE, "-superimpose-bg-fit",
                           i < argc ? argv[i] : "");
         }
         else if (strcmp(argv[i], "-cpu-clock") == 0) {
@@ -737,6 +854,13 @@ const char *x68k_config_usage(void) {
            "  -series <機種>      機種シリーズ（既定: x68000）。バス wait の表を選ぶ\n"
            "  -accelerator <名前> X68030 専用 CPU アクセラレータ（既定: none）\n"
            "  -window-scale <倍率> 画面の大きさ: 1 | 1.5 | 2 | fullscreen（既定: 1）\n"
+           "  -superimpose <真偽> スーパーインポーズ合成（背景の上にキー色を抜いた\n"
+           "                      ゲスト画面を重ねる）。-superimpose-key <RRGGBB> で\n"
+           "                      キー色（既定 000000）、\n"
+           "                      -superimpose-bg-brightness <0.0〜1.0> で背景の明るさ、\n"
+           "                      -superimpose-bg-fit <fill|fit|stretch> で背景の合わせ方、\n"
+           "                      -superimpose-bg-window <タイトル> で他ウィンドウを背景に、\n"
+           "                      -superimpose-bg-crop <x,y,w,h> で背景の切り取り\n"
            "  -bus-timing <on|off> off でバス wait なし（計測・デバッグ専用。既定: on）\n"
            "  -ram-init <モード>  リセット・起動のたびにメインRAMを埋める（試験用）:\n"
            "                      off | zero | random（既定: off）\n"
@@ -910,6 +1034,12 @@ void x68k_config_format_error(const x68k_config_error_t *error, char *buf, size_
                  error->key, error->value);
     } else if (error->code == X68K_CONFIG_ERROR_WINDOW_SCALE) {
         snprintf(buf, size, "%s の指定値が不正です: %s（1、1.5、2、fullscreen のいずれか）",
+                 error->key, error->value);
+    } else if (error->code == X68K_CONFIG_ERROR_SUPERIMPOSE) {
+        snprintf(buf, size,
+                 "%s の指定値が不正です: %s（キー色は RRGGBB の16進6桁、"
+                 "明るさは 0.0〜1.0、合わせ方は fill、fit、stretch、"
+                 "切り取りは x,y,w,h のいずれか）",
                  error->key, error->value);
     } else if (error->code == X68K_CONFIG_ERROR_JOYSTICK_PAD) {
         snprintf(buf, size, "%s の指定値が不正です: %s（0〜%d の整数）", error->key,
